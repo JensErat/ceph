@@ -9,6 +9,7 @@
 #include "global/global_context.h"
 #include "global/global_init.h"
 #include "exporter/util.h"
+#include "exporter/http_util.h"
 #include "exporter/DaemonMetricCollector.h"
 #include <filesystem>
 
@@ -1674,4 +1675,54 @@ TEST(Exporter, ZstdCompress) {
   check_round_trip("");
   check_round_trip("ceph_osd_numpg{ceph_daemon=\"osd.0\"} 42\n");
   check_round_trip(std::string(1 << 20, 'x'));
+}
+
+TEST(Exporter, CompressHttpResponse) {
+  namespace http = boost::beast::http;
+
+  auto make_response = []() {
+    http::response<http::string_body> response;
+    response.result(http::status::ok);
+    response.body() = "ceph_osd_numpg{ceph_daemon=\"osd.0\"} 42\n";
+    return response;
+  };
+  const std::string plain = make_response().body();
+
+  // No acceptable coding: body and headers stay untouched.
+  {
+    auto response = make_response();
+    EXPECT_FALSE(compress_http_response("", response));
+    EXPECT_EQ(response.body(), plain);
+    EXPECT_TRUE(response[http::field::content_encoding].empty());
+    EXPECT_TRUE(response[http::field::vary].empty());
+  }
+
+  // gzip, also when requested through the wildcard.
+  for (std::string_view header : {"gzip", "*"}) {
+    auto response = make_response();
+    EXPECT_TRUE(compress_http_response(header, response));
+    EXPECT_EQ(response[http::field::content_encoding], "gzip");
+    EXPECT_EQ(response[http::field::vary], "Accept-Encoding");
+    std::string decompressed;
+    ASSERT_TRUE(gunzip(response.body(), decompressed));
+    EXPECT_EQ(decompressed, plain);
+  }
+
+  // zstd, when explicitly requested.
+  {
+    auto response = make_response();
+    EXPECT_TRUE(compress_http_response("zstd", response));
+    EXPECT_EQ(response[http::field::content_encoding], "zstd");
+    EXPECT_EQ(response[http::field::vary], "Accept-Encoding");
+    std::string decompressed;
+    ASSERT_TRUE(unzstd(response.body(), decompressed));
+    EXPECT_EQ(decompressed, plain);
+  }
+
+  // An empty body is left alone.
+  {
+    http::response<http::string_body> response;
+    EXPECT_FALSE(compress_http_response("gzip", response));
+    EXPECT_TRUE(response[http::field::content_encoding].empty());
+  }
 }

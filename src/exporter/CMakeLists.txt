@@ -1,6 +1,7 @@
 set(exporter_srcs
   ceph_exporter.cc
   DaemonMetricCollector.cc
+  http_util.cc
   web_server.cc
   util.cc
   )
