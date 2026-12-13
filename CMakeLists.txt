@@ -866,6 +866,14 @@ add_custom_target(check
 
 option(WITH_SYSTEMD "build with systemd support" ON)
 
+option(WITH_SYSTEM_ZSTD "use prebuilt libzstd in system" OFF)
+if(WITH_SYSTEM_ZSTD)
+  find_package(Zstd 1.4.4 REQUIRED)
+else()
+  include(BuildZstd)
+  build_Zstd()
+endif()
+
 add_subdirectory(src)
 
 add_subdirectory(qa)
