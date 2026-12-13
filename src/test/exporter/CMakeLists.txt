@@ -7,6 +7,7 @@ add_executable(unittest_exporter
 target_link_libraries(unittest_exporter
   global
   ${UNITTEST_LIBS}
+  ZLIB::ZLIB
   )
 add_ceph_unittest(unittest_exporter)
 

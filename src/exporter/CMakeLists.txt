@@ -8,5 +8,6 @@ add_executable(ceph-exporter ${exporter_srcs})
 target_link_libraries(ceph-exporter
   global-static
   ceph-common
-  OpenSSL::SSL)
+  OpenSSL::SSL
+  ZLIB::ZLIB)
 install(TARGETS ceph-exporter DESTINATION bin)

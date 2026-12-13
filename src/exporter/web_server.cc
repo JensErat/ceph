@@ -4,6 +4,7 @@
 #include "global/global_init.h"
 #include "global/global_context.h"
 #include "exporter/DaemonMetricCollector.h"
+#include "exporter/util.h"
 
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl.hpp>   // SSL/TLS
@@ -64,7 +65,28 @@ protected:
       response_.body() = body;
       break;
     }
+    compress_response();
     write_response();
+  }
+
+  // Compress the response body if the client accepts gzip. Prometheus sends
+  // "Accept-Encoding: gzip" and transparently decompresses the response.
+  void compress_response() {
+    if (response_.body().empty()) {
+      return;
+    }
+    auto accept_encoding = request_[http::field::accept_encoding];
+    if (!http_accepts_gzip(
+            std::string_view(accept_encoding.data(), accept_encoding.size()))) {
+      return;
+    }
+    std::string compressed;
+    if (!gzip_compress(response_.body(), compressed)) {
+      return;
+    }
+    response_.body() = std::move(compressed);
+    response_.set(http::field::content_encoding, "gzip");
+    response_.set("Vary", "Accept-Encoding");
   }
 
   // Construct a response message based on the request target

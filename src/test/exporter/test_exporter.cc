@@ -14,8 +14,10 @@
 
 #include <regex>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <utility>
+#include <zlib.h>
 
 typedef std::map<std::string, std::string> labels_t;
 using ::testing::DoAll;
@@ -1557,4 +1559,70 @@ TEST(Exporter, HealthMetrics) {
 
     // Test an admin socket answering: metric value should be "1"
     verifyMetricValue("1", true);
+}
+
+static bool gunzip(std::string_view in, std::string &out) {
+  z_stream zs{};
+  // MAX_WBITS + 16: gzip wrapper.
+  if (inflateInit2(&zs, MAX_WBITS + 16) != Z_OK) {
+    return false;
+  }
+  out.clear();
+  zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(in.data()));
+  zs.avail_in = static_cast<uInt>(in.size());
+  char buffer[4096];
+  int ret = Z_OK;
+  while (ret != Z_STREAM_END) {
+    zs.next_out = reinterpret_cast<Bytef *>(buffer);
+    zs.avail_out = sizeof(buffer);
+    ret = inflate(&zs, Z_NO_FLUSH);
+    if (ret != Z_OK && ret != Z_STREAM_END) {
+      inflateEnd(&zs);
+      out.clear();
+      return false;
+    }
+    out.append(buffer, sizeof(buffer) - zs.avail_out);
+  }
+  inflateEnd(&zs);
+  return true;
+}
+
+TEST(Exporter, HttpAcceptsGzip) {
+  // Clients that request gzip, explicitly or through the wildcard.
+  EXPECT_TRUE(http_accepts_gzip("gzip"));
+  EXPECT_TRUE(http_accepts_gzip("GZIP"));
+  EXPECT_TRUE(http_accepts_gzip("x-gzip"));
+  EXPECT_TRUE(http_accepts_gzip("br, gzip;q=0.5"));
+  EXPECT_TRUE(http_accepts_gzip("*"));
+  EXPECT_TRUE(http_accepts_gzip("deflate, *;q=0.1"));
+  EXPECT_TRUE(http_accepts_gzip(" gzip ; q=0.5 "));
+
+  // Clients that do not.
+  EXPECT_FALSE(http_accepts_gzip(""));
+  EXPECT_FALSE(http_accepts_gzip("identity"));
+  EXPECT_FALSE(http_accepts_gzip("br, deflate"));
+  EXPECT_FALSE(http_accepts_gzip("gzip;q=0"));
+  EXPECT_FALSE(http_accepts_gzip("*;q=0"));
+  // An explicit coding takes precedence over the wildcard.
+  EXPECT_FALSE(http_accepts_gzip("gzip;q=0, *;q=1"));
+}
+
+TEST(Exporter, GzipCompress) {
+  auto check_round_trip = [](std::string_view payload) {
+    std::string compressed;
+    ASSERT_TRUE(gzip_compress(payload, compressed));
+    ASSERT_GE(compressed.size(), 2u);
+    // gzip magic number: this is a gzip stream, not zlib/deflate.
+    EXPECT_EQ(static_cast<unsigned char>(compressed[0]), 0x1f);
+    EXPECT_EQ(static_cast<unsigned char>(compressed[1]), 0x8b);
+
+    std::string decompressed;
+    ASSERT_TRUE(gunzip(compressed, decompressed));
+    EXPECT_EQ(decompressed, payload);
+  };
+
+  check_round_trip("");
+  check_round_trip("ceph_osd_numpg{ceph_daemon=\"osd.0\"} 42\n");
+  // Larger than the internal output buffer, so it goes through the loop.
+  check_round_trip(std::string(1 << 20, 'x'));
 }
