@@ -8,6 +8,7 @@ target_link_libraries(unittest_exporter
   global
   ${UNITTEST_LIBS}
   ZLIB::ZLIB
+  Zstd::Zstd
   )
 add_ceph_unittest(unittest_exporter)
 

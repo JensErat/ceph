@@ -69,23 +69,37 @@ protected:
     write_response();
   }
 
-  // Compress the response body if the client accepts gzip. Prometheus sends
-  // "Accept-Encoding: gzip" and transparently decompresses the response.
+  // Compress the response body with the best encoding the client accepts.
+  // Prometheus sends "Accept-Encoding: gzip" (and optionally zstd) and
+  // transparently decompresses the response.
   void compress_response() {
     if (response_.body().empty()) {
       return;
     }
     auto accept_encoding = request_[http::field::accept_encoding];
-    if (!http_accepts_gzip(
-            std::string_view(accept_encoding.data(), accept_encoding.size()))) {
+    std::string_view header(accept_encoding.data(), accept_encoding.size());
+
+    std::string compressed;
+    const char *encoding = nullptr;
+    switch (http_negotiate_content_encoding(header)) {
+    case http_content_encoding::gzip:
+      if (gzip_compress(response_.body(), compressed)) {
+        encoding = "gzip";
+      }
+      break;
+    case http_content_encoding::zstd:
+      if (zstd_compress(response_.body(), compressed)) {
+        encoding = "zstd";
+      }
+      break;
+    case http_content_encoding::identity:
       return;
     }
-    std::string compressed;
-    if (!gzip_compress(response_.body(), compressed)) {
+    if (!encoding) {
       return;
     }
     response_.body() = std::move(compressed);
-    response_.set(http::field::content_encoding, "gzip");
+    response_.set(http::field::content_encoding, encoding);
     response_.set("Vary", "Accept-Encoding");
   }
 

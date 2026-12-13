@@ -9,5 +9,6 @@ target_link_libraries(ceph-exporter
   global-static
   ceph-common
   OpenSSL::SSL
-  ZLIB::ZLIB)
+  ZLIB::ZLIB
+  Zstd::Zstd)
 install(TARGETS ceph-exporter DESTINATION bin)

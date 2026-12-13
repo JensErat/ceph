@@ -11,6 +11,7 @@
 #include <limits>
 #include <sstream>
 #include <zlib.h>
+#include <zstd.h>
 
 #include "common/debug.h"
 
@@ -92,19 +93,27 @@ bool ascii_iequals(std::string_view a, std::string_view b) {
 
 } // namespace
 
-bool http_accepts_gzip(std::string_view accept_encoding) {
-  bool gzip_seen = false;
-  bool gzip_acceptable = false;
-  bool wildcard_seen = false;
-  bool wildcard_acceptable = false;
+namespace {
 
-  while (!accept_encoding.empty()) {
-    size_t comma = accept_encoding.find(',');
-    std::string_view item = trim(accept_encoding.substr(0, comma));
+struct accept_encoding_weights {
+  bool gzip_seen = false;
+  double gzip_q = 0.0;
+  bool zstd_seen = false;
+  double zstd_q = 0.0;
+  bool wildcard_seen = false;
+  double wildcard_q = 0.0;
+};
+
+accept_encoding_weights parse_accept_encoding(std::string_view header) {
+  accept_encoding_weights weights;
+
+  while (!header.empty()) {
+    size_t comma = header.find(',');
+    std::string_view item = trim(header.substr(0, comma));
     if (comma == std::string_view::npos) {
-      accept_encoding = {};
+      header = {};
     } else {
-      accept_encoding.remove_prefix(comma + 1);
+      header.remove_prefix(comma + 1);
     }
     if (item.empty()) {
       continue;
@@ -140,22 +149,41 @@ bool http_accepts_gzip(std::string_view accept_encoding) {
     coding = trim(coding);
 
     if (ascii_iequals(coding, "gzip") || ascii_iequals(coding, "x-gzip")) {
-      gzip_seen = true;
-      gzip_acceptable = q > 0.0;
+      weights.gzip_seen = true;
+      weights.gzip_q = q;
+    } else if (ascii_iequals(coding, "zstd")) {
+      weights.zstd_seen = true;
+      weights.zstd_q = q;
     } else if (coding == "*") {
-      wildcard_seen = true;
-      wildcard_acceptable = q > 0.0;
+      weights.wildcard_seen = true;
+      weights.wildcard_q = q;
     }
   }
 
-  // An explicit entry for gzip takes precedence over the wildcard.
-  if (gzip_seen) {
-    return gzip_acceptable;
+  return weights;
+}
+
+} // namespace
+
+http_content_encoding http_negotiate_content_encoding(
+    std::string_view accept_encoding) {
+  accept_encoding_weights weights = parse_accept_encoding(accept_encoding);
+
+  // A wildcard is satisfied by gzip, which every client understands. zstd is
+  // only used when the client explicitly requests it.
+  double gzip_q = weights.gzip_seen
+                      ? weights.gzip_q
+                      : (weights.wildcard_seen ? weights.wildcard_q : 0.0);
+  double zstd_q = weights.zstd_seen ? weights.zstd_q : 0.0;
+
+  // Prefer zstd on a tie: it compresses better and faster than gzip.
+  if (zstd_q > 0.0 && zstd_q >= gzip_q) {
+    return http_content_encoding::zstd;
   }
-  if (wildcard_seen) {
-    return wildcard_acceptable;
+  if (gzip_q > 0.0) {
+    return http_content_encoding::gzip;
   }
-  return false;
+  return http_content_encoding::identity;
 }
 
 bool gzip_compress(std::string_view data, std::string &out) {
@@ -192,5 +220,20 @@ bool gzip_compress(std::string_view data, std::string &out) {
     out.append(buffer, sizeof(buffer) - zs.avail_out);
   }
   deflateEnd(&zs);
+  return true;
+}
+
+bool zstd_compress(std::string_view data, std::string &out) {
+  out.resize(ZSTD_compressBound(data.size()));
+  // ZSTD_compress requires a valid source pointer even for empty input.
+  static const char empty = '\0';
+  const void *src = data.empty() ? &empty : data.data();
+  size_t compressed = ZSTD_compress(out.data(), out.size(), src, data.size(),
+                                   ZSTD_CLEVEL_DEFAULT);
+  if (ZSTD_isError(compressed)) {
+    out.clear();
+    return false;
+  }
+  out.resize(compressed);
   return true;
 }

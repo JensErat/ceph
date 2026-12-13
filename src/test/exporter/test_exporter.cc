@@ -18,6 +18,7 @@
 #include <vector>
 #include <utility>
 #include <zlib.h>
+#include <zstd.h>
 
 typedef std::map<std::string, std::string> labels_t;
 using ::testing::DoAll;
@@ -1587,24 +1588,36 @@ static bool gunzip(std::string_view in, std::string &out) {
   return true;
 }
 
-TEST(Exporter, HttpAcceptsGzip) {
-  // Clients that request gzip, explicitly or through the wildcard.
-  EXPECT_TRUE(http_accepts_gzip("gzip"));
-  EXPECT_TRUE(http_accepts_gzip("GZIP"));
-  EXPECT_TRUE(http_accepts_gzip("x-gzip"));
-  EXPECT_TRUE(http_accepts_gzip("br, gzip;q=0.5"));
-  EXPECT_TRUE(http_accepts_gzip("*"));
-  EXPECT_TRUE(http_accepts_gzip("deflate, *;q=0.1"));
-  EXPECT_TRUE(http_accepts_gzip(" gzip ; q=0.5 "));
+TEST(Exporter, HttpNegotiateContentEncoding) {
+  using encoding = http_content_encoding;
 
-  // Clients that do not.
-  EXPECT_FALSE(http_accepts_gzip(""));
-  EXPECT_FALSE(http_accepts_gzip("identity"));
-  EXPECT_FALSE(http_accepts_gzip("br, deflate"));
-  EXPECT_FALSE(http_accepts_gzip("gzip;q=0"));
-  EXPECT_FALSE(http_accepts_gzip("*;q=0"));
-  // An explicit coding takes precedence over the wildcard.
-  EXPECT_FALSE(http_accepts_gzip("gzip;q=0, *;q=1"));
+  // gzip is the baseline and is used for the wildcard.
+  EXPECT_EQ(http_negotiate_content_encoding("gzip"), encoding::gzip);
+  EXPECT_EQ(http_negotiate_content_encoding("GZIP"), encoding::gzip);
+  EXPECT_EQ(http_negotiate_content_encoding("x-gzip"), encoding::gzip);
+  EXPECT_EQ(http_negotiate_content_encoding("br, gzip;q=0.5"), encoding::gzip);
+  EXPECT_EQ(http_negotiate_content_encoding("*"), encoding::gzip);
+  EXPECT_EQ(http_negotiate_content_encoding("deflate, *;q=0.1"), encoding::gzip);
+  EXPECT_EQ(http_negotiate_content_encoding(" gzip ; q=0.5 "), encoding::gzip);
+
+  // zstd is only used when explicitly requested, and wins ties.
+  EXPECT_EQ(http_negotiate_content_encoding("zstd"), encoding::zstd);
+  EXPECT_EQ(http_negotiate_content_encoding("zstd,gzip"), encoding::zstd);
+  EXPECT_EQ(http_negotiate_content_encoding("gzip;q=0.5, zstd;q=0.5"),
+            encoding::zstd);
+  EXPECT_EQ(http_negotiate_content_encoding("gzip, zstd;q=0.5"), encoding::gzip);
+  EXPECT_EQ(http_negotiate_content_encoding("gzip;q=0, zstd"), encoding::zstd);
+
+  // No supported coding.
+  EXPECT_EQ(http_negotiate_content_encoding(""), encoding::identity);
+  EXPECT_EQ(http_negotiate_content_encoding("identity"), encoding::identity);
+  EXPECT_EQ(http_negotiate_content_encoding("br, deflate"), encoding::identity);
+  EXPECT_EQ(http_negotiate_content_encoding("gzip;q=0"), encoding::identity);
+  EXPECT_EQ(http_negotiate_content_encoding("*;q=0"), encoding::identity);
+  EXPECT_EQ(http_negotiate_content_encoding("gzip;q=0, *;q=1"),
+            encoding::identity);
+  // An explicit zstd refusal falls back to gzip via the wildcard.
+  EXPECT_EQ(http_negotiate_content_encoding("zstd;q=0, *;q=1"), encoding::gzip);
 }
 
 TEST(Exporter, GzipCompress) {
@@ -1624,5 +1637,41 @@ TEST(Exporter, GzipCompress) {
   check_round_trip("");
   check_round_trip("ceph_osd_numpg{ceph_daemon=\"osd.0\"} 42\n");
   // Larger than the internal output buffer, so it goes through the loop.
+  check_round_trip(std::string(1 << 20, 'x'));
+}
+
+static bool unzstd(std::string_view in, std::string &out) {
+  unsigned long long size = ZSTD_getFrameContentSize(in.data(), in.size());
+  if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN) {
+    return false;
+  }
+  out.resize(size);
+  size_t decompressed = ZSTD_decompress(out.data(), out.size(), in.data(),
+                                       in.size());
+  if (ZSTD_isError(decompressed) || decompressed != size) {
+    out.clear();
+    return false;
+  }
+  return true;
+}
+
+TEST(Exporter, ZstdCompress) {
+  auto check_round_trip = [](std::string_view payload) {
+    std::string compressed;
+    ASSERT_TRUE(zstd_compress(payload, compressed));
+    ASSERT_GE(compressed.size(), 4u);
+    // zstd frame magic number.
+    EXPECT_EQ(static_cast<unsigned char>(compressed[0]), 0x28);
+    EXPECT_EQ(static_cast<unsigned char>(compressed[1]), 0xb5);
+    EXPECT_EQ(static_cast<unsigned char>(compressed[2]), 0x2f);
+    EXPECT_EQ(static_cast<unsigned char>(compressed[3]), 0xfd);
+
+    std::string decompressed;
+    ASSERT_TRUE(unzstd(compressed, decompressed));
+    EXPECT_EQ(decompressed, payload);
+  };
+
+  check_round_trip("");
+  check_round_trip("ceph_osd_numpg{ceph_daemon=\"osd.0\"} 42\n");
   check_round_trip(std::string(1 << 20, 'x'));
 }
